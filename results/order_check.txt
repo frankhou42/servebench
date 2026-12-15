@@ -1,0 +1,7 @@
+# uv run python scripts/order_check.py  (same machine, right after the main run)
+shared_prefix   122.1 tok/s  ttft p50   1108  tpot 49.5
+unique          123.0 tok/s  ttft p50   1077  tpot 48.9
+shared_prefix   123.4 tok/s  ttft p50   1065  tpot 48.9
+unique          122.2 tok/s  ttft p50   1092  tpot 49.0
+shared_prefix   122.3 tok/s  ttft p50   1082  tpot 49.5
+unique          121.7 tok/s  ttft p50   1105  tpot 49.6
