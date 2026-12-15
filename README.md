@@ -16,7 +16,7 @@ A small LLM serving engine written from scratch in PyTorch: a Llama-architecture
 | Prompt | 544 tokens; *shared-prefix* set = one common 512-token prefix + 32 unique tokens |
 | Output | exactly 64 tokens (EOS ignored) |
 | Repeats | 1 unmeasured warm-up + 3 measured runs per configuration; tables show the median |
-| Code | commit `a8c62c4` produced the measurements (recorded in [`results/env.json`](results/env.json)) |
+| Code | commit `564f21e` produced the measurements (recorded in [`results/env.json`](results/env.json)) |
 
 Each experiment changes one variable. **Batching** sweeps concurrency over 1, 2, 4, 8, 16, with max batch size = concurrency, unique prompts, and the prefix cache off. Concurrency 1 is serial serving. **Prefix caching** holds concurrency at 8 and crosses cache off/on with unique/shared-prefix prompts.
 
