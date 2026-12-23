@@ -181,7 +181,7 @@ def plot_openloop(rows: list[dict], env: dict, out: Path) -> None:
             _style(ax, title, unit)
             ax.set_xlabel("requests offered / s", color=TEXT2, fontsize=9)
             ax.set_xlim(left=0)
-        row[0].legend(frameon=False, fontsize=8.5, labelcolor=TEXT)
+    axes[0][-1].legend(frameon=False, fontsize=8.5, labelcolor=TEXT, loc="upper left")
     fig.text(0.01, 0.005,
              f"{env['model']} · {env['dtype']} · {env['chip']} ({env['device']}) · Poisson "
              f"arrivals for {a_['window']:g} s · {a_['prompt_len']}-token prompts, "
