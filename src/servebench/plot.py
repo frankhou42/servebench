@@ -156,10 +156,90 @@ def table(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+PANELS = [("ttft_p95_ms", "Time to first token, p95", "s", 1e-3),
+          ("queue_p95_ms", "Time in the queue, p95", "s", 1e-3),
+          ("gap_p99_ms", "Pause between tokens, p99", "ms", 1),
+          ("output_tok_per_s", "Output", "tokens / s", 1),
+          ("rejected_frac", "Turned away", "% of requests", 100)]
+PROMPTS = {"unique": "Unique prompts, prefix cache off",
+           "shared_prefix": "Shared 512-token prefix, prefix cache on"}
+
+
+def plot_openloop(rows: list[dict], env: dict, out: Path) -> None:
+    a_ = env["args"]
+    fig, axes = plt.subplots(2, len(PANELS), figsize=(16, 7.4))
+    fig.patch.set_facecolor("white")
+    for row, workload, top in zip(axes, PROMPTS, (0.975, 0.485)):
+        fig.text(0.01, top, PROMPTS[workload], fontsize=12, color=TEXT, weight="bold")
+        for ax, (metric, title, unit, scale) in zip(row, PANELS):
+            for chunk, color, label in (("whole", BLUE, "whole-prompt prefill"),
+                                        (a_["chunk"], ORANGE, f"{a_['chunk']}-token chunks")):
+                mine = [{**r, metric: r[metric] * scale} for r in rows
+                        if r["workload"] == workload and r["chunk"] == chunk]
+                _line(ax, sorted({r["rate"] for r in mine}), agg(mine, ["rate"], metric),
+                      color, label)
+            _style(ax, title, unit)
+            ax.set_xlabel("requests offered / s", color=TEXT2, fontsize=9)
+            ax.set_xlim(left=0)
+        row[0].legend(frameon=False, fontsize=8.5, labelcolor=TEXT)
+    fig.text(0.01, 0.005,
+             f"{env['model']} · {env['dtype']} · {env['chip']} ({env['device']}) · Poisson "
+             f"arrivals for {a_['window']:g} s · {a_['prompt_len']}-token prompts, "
+             f"{a_['max_new_tokens']} output tokens · batch {a_['max_batch']}, queue "
+             f"{a_['max_queue']} · median of {a_['repeats']} runs, whiskers = min-max · commit "
+             f"{env['commit']}", fontsize=8, color=TEXT2)
+    fig.tight_layout(rect=(0, 0.025, 1, 0.965), h_pad=4.5)
+    fig.savefig(out, dpi=150)
+
+
+def openloop_table(rows: list[dict], env: dict) -> str:
+    groups = defaultdict(list)
+    for r in rows:
+        chunk = r["chunk"] if r["chunk"] == "whole" else int(r["chunk"])
+        groups[r["workload"], r["rate"], chunk].append(r)
+
+    def cells(rs):
+        med = {m: float(np.median([r[m] for r in rs])) for m in
+               ("ttft_p50_ms", "ttft_p95_ms", "queue_p95_ms", "gap_p50_ms", "gap_p99_ms",
+                "output_tok_per_s")}
+        rejected, offered = (int(sum(r[k] for r in rs)) for k in ("rejected", "offered"))
+        return (f"{med['ttft_p50_ms']:,.0f} | {med['ttft_p95_ms']:,.0f} | "
+                f"{med['queue_p95_ms']:,.0f} | {med['gap_p50_ms']:.0f} | {med['gap_p99_ms']:.0f} | "
+                f"{med['output_tok_per_s']:.0f} | {rejected}/{offered} |")
+
+    metrics = ("TTFT p50 | TTFT p95 | Queue p95 | Pause p50 | Pause p99 | Output tok/s | "
+               "Turned away |")
+    a_ = env["args"]
+    main_sweep = ("whole", a_["chunk"])
+    L = ["# Paced arrivals", "",
+         "Times in ms, median across repeats; turned-away requests are summed. *Pause* is the "
+         "time between two tokens of one request. Raw: `runs.csv`, `raw/`.", "",
+         "| Prompts | Requests/s | Prefill | " + metrics, "|---|---:|---|" + "---:|" * 7]
+    for (w, rate, chunk), rs in sorted(groups.items(), key=lambda g: (g[0][0] != "unique",
+                                                                      g[0][1], str(g[0][2]) != "whole")):
+        if chunk in main_sweep:
+            L.append(f"| {w} | {rate:g} | {chunk} | " + cells(rs))
+    L += ["", f"## Chunk size, unique prompts at {a_['chunk_rate']:g} requests/s", "",
+          "| Prompt tokens per step | " + metrics, "|---|" + "---:|" * 7]
+    at = [(c, rs) for (w, rate, c), rs in groups.items()
+          if w == "unique" and rate == a_["chunk_rate"]]
+    for chunk, rs in sorted(at, key=lambda g: -1e9 if g[0] == "whole" else -g[0]):
+        L.append(f"| {chunk} | " + cells(rs))
+    return "\n".join(L) + "\n"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="servebench-plot")
     ap.add_argument("--results", default="results")
+    ap.add_argument("--openloop", type=Path, help="folder written by servebench-openloop")
     args = ap.parse_args(argv)
+    if args.openloop:
+        rows = load(args.openloop / "runs.csv")
+        env = json.loads((args.openloop / "env.json").read_text())
+        plot_openloop(rows, env, args.openloop / "openloop.png")
+        (args.openloop / "report.md").write_text(openloop_table(rows, env))
+        print(f"wrote {args.openloop / 'openloop.png'} and {args.openloop / 'report.md'}")
+        return 0
     res = Path(args.results)
     rows = load(res / "runs.csv")
     env = json.loads((res / "env.json").read_text())

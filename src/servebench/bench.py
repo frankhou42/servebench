@@ -109,6 +109,12 @@ def configs(args) -> list[dict]:
     return out
 
 
+def default_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
 def git_commit() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True,
@@ -121,7 +127,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="servebench")
     ap.add_argument("--model", default="HuggingFaceTB/SmolLM2-360M")
     ap.add_argument("--revision", default=None)
-    ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument("--device", default=default_device())
     ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16", "float32"])
     ap.add_argument("--requests", type=int, default=48)
     ap.add_argument("--prompt-len", type=int, default=544)
@@ -152,7 +158,7 @@ def main(argv=None) -> int:
         "commit": git_commit(), "model": args.model, "device": args.device,
         "dtype": args.dtype, "torch": torch.__version__,
         "python": platform.python_version(), "machine": platform.machine(),
-        "chip": _chip(), "weights_mib": model.nbytes / MiB,
+        "chip": chip(args.device), "weights_mib": model.nbytes / MiB,
         "baseline_alloc_mib": allocated_bytes(model.device) / MiB,
         "args": vars(args), "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
@@ -198,7 +204,9 @@ def main(argv=None) -> int:
     return 0
 
 
-def _chip() -> str:
+def chip(device: str = "") -> str:
+    if device.startswith("cuda"):
+        return torch.cuda.get_device_name()
     try:
         return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
                               capture_output=True, text=True, check=True).stdout.strip()
