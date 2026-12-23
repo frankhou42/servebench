@@ -114,9 +114,9 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default="HuggingFaceTB/SmolLM2-360M")
     ap.add_argument("--device", default=default_device())
     ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16", "float32"])
-    ap.add_argument("--rates", type=float, nargs="+", default=[1, 2, 2.5, 3, 4],
+    ap.add_argument("--rates", type=float, nargs="+", default=[1, 2, 3, 5],
                     help="requests/s, unique prompts")
-    ap.add_argument("--shared-rates", type=float, nargs="+", default=[1, 2, 3, 4, 6],
+    ap.add_argument("--shared-rates", type=float, nargs="+", default=[2, 4, 6, 8],
                     help="requests/s, shared-prefix prompts with the prefix cache on")
     ap.add_argument("--chunk", type=int, default=128, help="prompt tokens per step")
     ap.add_argument("--extra-chunks", type=int, nargs="*", default=[64, 256])
