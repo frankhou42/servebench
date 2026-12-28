@@ -2,14 +2,22 @@
 block-level prefix cache.
 
 Each call to step():
-  1. admits waiting requests into free cache slots. Each admitted request is
-     prefilled on its own, which produces its first token (TTFT is measured
-     here);
+  1. admits waiting requests into free cache slots and prefills them one at a
+     time. The end of a prefill produces the request's first token (TTFT is
+     measured here);
   2. runs one batched decode step that produces the next token for every
      running request;
   3. retires requests that reached max_new_tokens and frees their slots.
 
 With max_batch=1 this degenerates to serving requests one at a time.
+
+Chunked prefill (prefill_chunk=N): step 1 processes at most N prompt tokens in
+total, oldest request first, so a long prompt is spread over several steps and
+running requests get a token in between. Without it, every running request
+waits while a newly admitted prompt is prefilled whole.
+
+Admission control (max_queue=N): submit() turns a request away when N are
+already waiting for a slot.
 
 Prefix cache: prompts are split into 16-token blocks. After a prefill, the
 KV of every full prompt block is copied into a cache keyed by the exact token
@@ -41,11 +49,15 @@ class Request:
     arrival: float = 0.0
     # filled in by the engine
     output: list[int] = field(default_factory=list)
+    token_times: list[float] = field(default_factory=list)
+    start_time: float | None = None  # when its prefill began: the queue ends here
     first_token_time: float | None = None
     finish_time: float | None = None
     cached_tokens: int = 0
     error: str | None = None
+    rejected: bool = False  # turned away by admission control
     slot: int = -1
+    prefilled: int = 0  # prompt tokens already in the KV cache
 
     @property
     def length(self) -> int:  # tokens currently in the KV cache
@@ -107,43 +119,64 @@ def allocated_bytes(device: torch.device) -> int:
 
 
 class Engine:
-    def __init__(self, model: Model, max_batch: int, prefix_cache_blocks: int = 0):
+    def __init__(self, model: Model, max_batch: int, prefix_cache_blocks: int = 0,
+                 prefill_chunk: int | None = None, max_queue: int | None = None):
+        assert prefill_chunk is None or prefill_chunk > 0
         self.model = model
         self.max_batch = max_batch
         self.cache = model.new_cache(max_batch)
         self.prefix = PrefixCache(model, prefix_cache_blocks) if prefix_cache_blocks else None
         self.free_slots = list(range(max_batch))  # min-heap: keeps slots compact
+        self.prefill_chunk = prefill_chunk
+        self.max_queue = max_queue
         self.waiting: deque[Request] = deque()
+        self.prefilling: deque[Request] = deque()  # has a slot, prompt not finished
         self.running: list[Request] = []
         self.peak_bytes = allocated_bytes(model.device)
         self.decode_steps = 0
 
-    def submit(self, req: Request) -> None:
+    def submit(self, req: Request) -> bool:
+        """Queues the request. Returns False if it was turned away."""
+        if self.max_queue is not None and len(self.waiting) >= self.max_queue:
+            req.rejected, req.error = True, "queue full"
+            req.finish_time = time.perf_counter()
+            return False
         if len(req.prompt) + req.max_new_tokens > self.model.max_len:
             req.error = "prompt + max_new_tokens exceeds max_len"
         self.waiting.append(req)
+        return True
 
     def busy(self) -> bool:
-        return bool(self.waiting or self.running)
+        return bool(self.waiting or self.prefilling or self.running)
 
     def _sample(self, logits: torch.Tensor) -> list[int]:
         return logits.argmax(dim=-1).view(-1).tolist()  # greedy; .tolist() syncs
 
-    def _admit(self, req: Request) -> None:
-        req.slot = heapq.heappop(self.free_slots)
-        start = 0
-        if self.prefix is not None:
-            for b, (k, v) in enumerate(self.prefix.match(req.prompt)):
-                self.cache.k[:, req.slot, :, b * BLOCK:(b + 1) * BLOCK] = k
-                self.cache.v[:, req.slot, :, b * BLOCK:(b + 1) * BLOCK] = v
-                start = (b + 1) * BLOCK
-        req.cached_tokens = start
-        logits = self.model.prefill(self.cache, req.slot, req.prompt[start:], start)
-        req.output.append(self._sample(logits)[0])
-        req.first_token_time = time.perf_counter()
-        if self.prefix is not None:
-            self.prefix.insert(self.cache, req.slot, req.prompt)
-        self.running.append(req)
+    def _prefill(self, req: Request, budget: int | None) -> int:
+        """Processes up to `budget` prompt tokens (all of them if None).
+        Returns how many it processed. The last one yields the first token."""
+        if req.start_time is None:
+            # Looked up only now, so that a request can reuse blocks from one
+            # that was admitted with it but prefilled first.
+            req.start_time = time.perf_counter()
+            if self.prefix is not None:
+                for b, (k, v) in enumerate(self.prefix.match(req.prompt)):
+                    self.cache.k[:, req.slot, :, b * BLOCK:(b + 1) * BLOCK] = k
+                    self.cache.v[:, req.slot, :, b * BLOCK:(b + 1) * BLOCK] = v
+                    req.prefilled = (b + 1) * BLOCK
+            req.cached_tokens = req.prefilled
+        start = req.prefilled
+        end = len(req.prompt) if budget is None else min(len(req.prompt), start + budget)
+        logits = self.model.prefill(self.cache, req.slot, req.prompt[start:end], start)
+        req.prefilled = end
+        if end == len(req.prompt):
+            req.output.append(self._sample(logits)[0])
+            req.first_token_time = time.perf_counter()
+            req.token_times.append(req.first_token_time)
+            if self.prefix is not None:
+                self.prefix.insert(self.cache, req.slot, req.prompt)
+            self.running.append(req)
+        return end - start
 
     def step(self) -> list[Request]:
         finished: list[Request] = []
@@ -153,14 +186,25 @@ class Engine:
                 req.finish_time = time.perf_counter()
                 finished.append(req)
                 continue
+            req.slot = heapq.heappop(self.free_slots)
+            self.prefilling.append(req)
+
+        budget = self.prefill_chunk
+        while self.prefilling and (budget is None or budget > 0):
+            req = self.prefilling[0]
             try:
-                self._admit(req)
+                used = self._prefill(req, budget)
             except RuntimeError as e:  # e.g. out of memory
                 req.error = f"{type(e).__name__}: {e}"[:200]
                 req.finish_time = time.perf_counter()
-                if req.slot >= 0:
-                    heapq.heappush(self.free_slots, req.slot)
+                heapq.heappush(self.free_slots, req.slot)
                 finished.append(req)
+                self.prefilling.popleft()
+                continue
+            if budget is not None:
+                budget -= used
+            if req.prefilled == len(req.prompt):
+                self.prefilling.popleft()
 
         # Sorted by slot so a full batch is one contiguous slot range.
         active = sorted((r for r in self.running if len(r.output) < r.max_new_tokens),
@@ -169,8 +213,11 @@ class Engine:
             logits = self.model.decode(self.cache, [r.slot for r in active],
                                        [r.output[-1] for r in active],
                                        [r.length for r in active])
-            for r, t in zip(active, self._sample(logits)):
+            tokens = self._sample(logits)
+            now = time.perf_counter()
+            for r, t in zip(active, tokens):
                 r.output.append(t)
+                r.token_times.append(now)
             self.decode_steps += 1
 
         now = time.perf_counter()

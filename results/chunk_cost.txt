@@ -1,0 +1,10 @@
+Apple M1 Pro (mps), median of 15, ms
+
+tokens per pass   one pass (mid-prompt)   whole 544-token prompt
+             64                      44                      383
+            128                      70                      312
+            256                     107                      253
+            544                     226                      226
+
+decode 15 sequences, contiguous slots    42
+decode 15 sequences, hole in the middle  79

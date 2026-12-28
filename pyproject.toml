@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 servebench = "servebench.bench:main"
+servebench-openloop = "servebench.openloop:main"
 servebench-plot = "servebench.plot:main"
 
 [dependency-groups]

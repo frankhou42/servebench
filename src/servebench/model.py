@@ -158,9 +158,7 @@ class Model:
         sin = self.sin[positions].unsqueeze(1)
         x = self.embed[tokens]  # [B, T, hidden]
         slot_idx = slots.view(B, 1).expand(B, T)
-        G = H // KV
-        if G > 1 and T > 1:
-            mask = mask.repeat(1, 1, G, 1)  # rows are ordered (group, t)
+        mask = self._expand_mask(mask, T)
         first = int(slots_list[0]) if slots_list else 0
         contiguous = first if slots_list == list(range(first, first + B)) else None
         for li, L in enumerate(self.layers):
@@ -176,23 +174,39 @@ class Model:
             ck, cv = cache.k[li], cache.v[li]
             ck[slot_idx, :, positions] = k.transpose(1, 2)
             cv[slot_idx, :, positions] = v.transpose(1, 2)
-            if contiguous is not None:  # zero-copy view of the slot range
-                keys = ck[contiguous:contiguous + B, :, :kv_len]
-                vals = cv[contiguous:contiguous + B, :, :kv_len]
-            else:
-                keys = ck[:, :, :kv_len].index_select(0, slots)
-                vals = cv[:, :, :kv_len].index_select(0, slots)
-            # Grouped-query attention without copying K/V per query head:
-            # fold the G query heads that share a KV head into the row axis.
-            a = F.scaled_dot_product_attention(q.reshape(B, KV, G * T, D), keys, vals,
-                                               attn_mask=mask)
-            a = a.view(B, H, T, D)
+            keys, vals = self._gather(ck, cv, slots, contiguous, kv_len)
+            a = self._attend(q, keys, vals, mask)
             x = x + a.transpose(1, 2).reshape(B, T, H * D) @ L["o"].T
             h = _rms_norm(x, L["ln2"], cfg.rms_eps)
             g, u = (h @ L["gate_up"].T).chunk(2, dim=-1)
             x = x + (F.silu(g) * u) @ L["down"].T
         x = _rms_norm(x[:, -1], self.norm, cfg.rms_eps)
         return x @ self.lm_head.T
+
+    # These three are methods so that scripts/kv_copy.py can swap them.
+
+    @staticmethod
+    def _gather(ck, cv, slots, contiguous, kv_len):
+        """Cached K/V of the running sequences, [B, kv_heads, kv_len, head_dim]."""
+        if contiguous is not None:  # zero-copy view of the slot range
+            rows = slice(contiguous, contiguous + len(slots))
+            return ck[rows, :, :kv_len], cv[rows, :, :kv_len]
+        return (ck[:, :, :kv_len].index_select(0, slots),
+                cv[:, :, :kv_len].index_select(0, slots))
+
+    def _expand_mask(self, mask, T):
+        G = self.cfg.n_heads // self.cfg.n_kv_heads
+        return mask.repeat(1, 1, G, 1) if G > 1 and T > 1 else mask  # rows: (group, t)
+
+    @staticmethod
+    def _attend(q, keys, vals, mask):
+        """Grouped-query attention without copying K/V per query head: the G
+        query heads that share a KV head are folded into the row axis."""
+        B, H, T, D = q.shape
+        KV = keys.shape[1]
+        a = F.scaled_dot_product_attention(q.reshape(B, KV, H // KV * T, D), keys, vals,
+                                           attn_mask=mask)
+        return a.view(B, H, T, D)
 
     def prefill(self, cache: KVCache, slot: int, tokens: list[int], start: int) -> torch.Tensor:
         """Process tokens at positions [start, start + n) for one sequence whose

@@ -7,6 +7,8 @@ compare token-for-token.
    tokens as when served alone with no cache.
 4. Prefix cache bookkeeping: hits are block-aligned, never cover the last
    prompt token, and the cache respects its capacity.
+5. Chunked prefill changes nothing about the tokens, keeps running requests
+   moving, and respects its budget. Full queues turn requests away.
 """
 from pathlib import Path
 
@@ -33,8 +35,10 @@ def tok():
     return Tokenizer.from_file(str(path / "tokenizer.json"))
 
 
-def serve(model, prompts, max_new, max_batch=1, prefix_blocks=0, concurrency=None):
-    engine = Engine(model, max_batch=max_batch, prefix_cache_blocks=prefix_blocks)
+def serve(model, prompts, max_new, max_batch=1, prefix_blocks=0, concurrency=None,
+          chunk=None):
+    engine = Engine(model, max_batch=max_batch, prefix_cache_blocks=prefix_blocks,
+                    prefill_chunk=chunk)
     concurrency = concurrency or max_batch
     pending = list(enumerate(prompts))[::-1]
     done, in_flight = [], 0
@@ -113,3 +117,86 @@ def test_oversized_request_fails_cleanly(model):
     assert reqs[0].error is not None
     assert reqs[1].error is None and len(reqs[1].output) == 10
     assert sorted(eng.free_slots) == [0, 1]
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 16, 100])
+def test_chunked_prefill_does_not_change_outputs(model, tok, chunk):
+    prompts = (make_prompts(tok, "shared_prefix", 4, prompt_len=70, prefix_len=48, seed=1)
+               + make_prompts(tok, "unique", 3, prompt_len=37, prefix_len=0, seed=2))
+    whole, _ = serve(model, prompts, 8, max_batch=1)
+    for blocks in (0, 64):
+        got, eng = serve(model, prompts, 8, max_batch=3, prefix_blocks=blocks, chunk=chunk)
+        assert [r.output for r in got] == [r.output for r in whole]
+        assert (eng.prefix is not None and eng.prefix.hits > 0) == bool(blocks)
+        assert sorted(eng.free_slots) == [0, 1, 2]
+
+
+def test_chunked_prefill_respects_budget_and_keeps_decoding(model, monkeypatch):
+    engine = Engine(model, max_batch=2, prefill_chunk=10)
+    per_step = []
+    real = model.prefill
+
+    def counting(cache, slot, tokens, start):
+        per_step[-1] += len(tokens)
+        return real(cache, slot, tokens, start)
+
+    monkeypatch.setattr(model, "prefill", counting)
+
+    def step():
+        per_step.append(0)
+        engine.step()
+
+    first, long = Request(0, [5] * 4, 40), Request(1, [6] * 95, 4)
+    engine.submit(first)
+    step()
+    engine.submit(long)
+    before = len(first.output)
+    while not long.output:
+        step()
+    assert max(per_step) <= 10 and sum(per_step) == 99
+    assert len(first.output) - before == 10  # one token in each of the ten steps
+
+
+def test_full_queue_turns_requests_away(model):
+    engine = Engine(model, max_batch=1, max_queue=2)
+    reqs = [Request(i, [1, 2, 3], 4) for i in range(5)]
+    engine.submit(reqs[0])
+    engine.step()  # takes the only slot
+    assert [engine.submit(r) for r in reqs[1:]] == [True, True, False, False]
+    while engine.busy():
+        engine.step()
+    assert [r.rejected for r in reqs] == [False, False, False, True, True]
+    assert all(len(r.output) == (0 if r.rejected else 4) for r in reqs)
+
+
+def test_open_loop_counts_latency_from_the_due_time(model):
+    from servebench.openloop import arrival_times, open_loop, summarize
+    due = arrival_times(50, 0.4, seed=3)
+    assert due == sorted(due) and [2 * t for t in due] == pytest.approx(
+        arrival_times(25, 0.8, seed=3))
+    engine = Engine(model, max_batch=2, prefill_chunk=8, max_queue=3)
+    reqs, t0 = open_loop(engine, [[1, 2, 3, 4]] * len(due), due, 4)
+    assert [r.rid for r in reqs] == list(range(len(due)))
+    assert [r.arrival - t0 for r in reqs] == pytest.approx(due)
+    ok = [r for r in reqs if not r.rejected]
+    assert all(r.arrival <= r.start_time <= r.first_token_time <= r.finish_time for r in ok)
+    s = summarize(reqs, t0, 0.4)
+    assert s["completed"] + s["rejected"] == s["offered"] and s["failures"] == 0
+
+
+def test_kv_copy_versions_agree(model, tok):
+    """The slow attention versions in scripts/kv_copy.py are the same function."""
+    import importlib.util
+    path = Path(__file__).parents[1] / "scripts" / "kv_copy.py"
+    spec = importlib.util.spec_from_file_location("kv_copy", path)
+    kv_copy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kv_copy)
+    prompts = make_prompts(tok, "unique", 3, prompt_len=30, prefix_len=0, seed=5)
+    try:
+        outputs = []
+        for cls in kv_copy.VERSIONS.values():
+            model.__class__ = cls
+            outputs.append(kv_copy.generate(model, prompts, 8))
+    finally:
+        model.__class__ = Model
+    assert all(o == outputs[0] for o in outputs)
